@@ -8,6 +8,18 @@
 //   - Backward (requirements): invoke ctx.Value(key) reveals which key types
 //     the function needs in its context parameter.
 //
+// # *http.Request exception
+//
+// Functions that accept *http.Request are treated identically to functions that
+// accept context.Context. Key bindings via
+//
+//	r = r.WithContext(context.WithValue(r.Context(), key, val))
+//
+// are tracked through the SSA def-use chain: r.Context() propagates r's key
+// set to the returned context, and r.WithContext(ctx) propagates ctx's key set
+// to the returned request. Callers that pass a *http.Request are checked for
+// required keys the same way as callers passing a context.Context.
+//
 // Facts are exported per function so interprocedural checking works across
 // package boundaries (go/analysis processes packages in dependency order).
 //
@@ -30,7 +42,51 @@
 //	//ctx:requires myapp/trace.Key,myapp/auth.UserKey
 //	func HandleRequest(ctx context.Context, ...) { ... }
 //
+// A function may also declare that a key must be ABSENT in any context passed
+// to it (a negative requirement). If a caller provably carries that key, the
+// analyzer reports an error:
+//
+//	//ctx:forbids myapp/firestore.transactionKey
+//	func DoWork(ctx context.Context) { ... }
+//
 // Annotations are additive: they extend, not replace, SSA-inferred keys.
+//
+// # Poison keys
+//
+// A "poison" key is a context key where the correct usage pattern is
+// read-then-write: read the key first (to guard against it already being set),
+// then write it. Reading the key from a context that already provably carries
+// it (i.e. after a write in the same control-flow path) is an error.
+//
+// Mark write sites with //ctx:poison:
+//
+//	ctx = context.WithValue(ctx, txKey{}, tx) //ctx:poison
+//
+// This produces two effects for the enclosing function:
+//   - The key is added to the function's PoisonKeys fact (so the key's
+//     "poison lineage" propagates to callers via buildValueKeys).
+//   - Any ctx.Value call in the same function (or a caller) where the context
+//     provably carries a poison-tainted value of that key is flagged.
+//
+// Multiple consecutive poison writes without an intervening read are allowed:
+//
+//	ctx = context.WithValue(ctx, txKey{}, tx1) //ctx:poison  // OK
+//	ctx = context.WithValue(ctx, txKey{}, tx2) //ctx:poison  // OK – no read in between
+//
+// Mark read sites with //ctx:optional so the key is never counted as required:
+//
+//	tx := ctx.Value(txKey{}) //ctx:optional
+//
+// # Global config
+//
+// [Config.GlobalOptionalKeys] lists key types globally ignored at read sites.
+// [Config.GlobalPoisonKeys]   lists key types treated as poison at every write
+// site; they are also implicitly optional at every read site.
+//
+// Both can be set programmatically or via analyzer flags:
+//
+//	-global-optional-keys=k1,k2
+//	-global-poison-keys=k1,k2
 //
 // # Known limitations
 //
@@ -64,15 +120,59 @@ var Analyzer = &analysis.Analyzer{
 	FactTypes: []analysis.Fact{(*FuncCtxFact)(nil)},
 }
 
+// ─── Config ───────────────────────────────────────────────────────────────────
+
+// Config holds runtime settings for the analyzer. Both the standalone CLI
+// (via Analyzer.Flags / singlechecker) and the golangci-lint plugin write
+// here before analysis runs; the analyzer reads it once per pass.
+var Config struct {
+	// GlobalOptionalKeys lists fully-qualified key types that are silently
+	// ignored at read sites. A ctx.Value call for one of these keys is never
+	// counted as a requirement, so callers are never checked for it.
+	GlobalOptionalKeys []string
+
+	// GlobalPoisonKeys lists fully-qualified key types that are treated as
+	// poison at every write site (context.WithValue). Reading a poison key
+	// from a context that provably carries it is an error.
+	// Poison keys are also automatically optional at read sites.
+	GlobalPoisonKeys []string
+}
+
+// commaSepFlag implements flag.Value so that Analyzer.Flags entries can bind
+// directly to []string fields in Config via a single comma-separated argument.
+type commaSepFlag []string
+
+func (f *commaSepFlag) String() string { return strings.Join(*f, ",") }
+func (f *commaSepFlag) Set(s string) error {
+	*f = splitKeys(s)
+	return nil
+}
+
+func init() {
+	Analyzer.Flags.Var((*commaSepFlag)(&Config.GlobalOptionalKeys),
+		"global-optional-keys",
+		"comma-separated key types never treated as required (e.g. tracing spans, feature flags)")
+	Analyzer.Flags.Var((*commaSepFlag)(&Config.GlobalPoisonKeys),
+		"global-poison-keys",
+		"comma-separated key types that must be read before being written (poison pattern)")
+}
+
 // ─── Facts ───────────────────────────────────────────────────────────────────
 
 // FuncCtxFact is an inter-package fact attached to a *types.Func.
-// RequiredKeys: fully-qualified key type strings the function's ctx must carry.
-// ProvidedKeys: key types this function guarantees to add to the ctx it holds
-// (used by callers that receive a context back from this function).
+//
+//   - RequiredKeys:  caller must provide these keys in the context.
+//   - ProvidedKeys:  callee adds these keys to the context it returns.
+//   - ForbiddenKeys: caller must not have these keys present (from //ctx:forbids).
+//   - PoisonKeys:    keys that this function writes with //ctx:poison semantics.
+//     A key in PoisonKeys is always also in ProvidedKeys. The PoisonKeys entry
+//     propagates poison lineage to callers' forward dataflow so that read-after-
+//     write detection works across call boundaries.
 type FuncCtxFact struct {
-	RequiredKeys []string
-	ProvidedKeys []string
+	RequiredKeys  []string
+	ProvidedKeys  []string
+	ForbiddenKeys []string
+	PoisonKeys    []string
 }
 
 func (*FuncCtxFact) AFact() {}
@@ -83,6 +183,12 @@ func (f *FuncCtxFact) String() string {
 	}
 	if len(f.ProvidedKeys) > 0 {
 		parts = append(parts, "provides="+strings.Join(f.ProvidedKeys, ","))
+	}
+	if len(f.ForbiddenKeys) > 0 {
+		parts = append(parts, "forbids="+strings.Join(f.ForbiddenKeys, ","))
+	}
+	if len(f.PoisonKeys) > 0 {
+		parts = append(parts, "poison="+strings.Join(f.PoisonKeys, ","))
 	}
 	return strings.Join(parts, " ")
 }
@@ -137,47 +243,51 @@ func intersectKeySet(a, b keySet) keySet {
 	return result
 }
 
-// ─── Optional-line tracking ───────────────────────────────────────────────────
+// ─── Per-line annotation tracking ────────────────────────────────────────────
 
-// optionalLines records source lines that carry a //ctx:optional marker.
-// A ctx.Value call on such a line is excluded from RequiredKeys inference.
-type optionalLines struct {
+// annotatedLines records source positions that carry a specific //ctx: marker.
+type annotatedLines struct {
 	fset   *token.FileSet
 	byFile map[string]map[int]bool // filename → set of line numbers
 }
 
-// buildOptionalLines scans all comments in the current package for
-// //ctx:optional markers and records their (filename, line) pairs.
-func buildOptionalLines(pass *analysis.Pass) *optionalLines {
-	ol := &optionalLines{
-		fset:   pass.Fset,
-		byFile: make(map[string]map[int]bool),
-	}
-	for _, f := range pass.Files {
-		for _, cg := range f.Comments {
-			for _, c := range cg.List {
-				if !strings.Contains(c.Text, "ctx:optional") {
-					continue
-				}
-				p := pass.Fset.Position(c.Pos())
-				if ol.byFile[p.Filename] == nil {
-					ol.byFile[p.Filename] = make(map[int]bool)
-				}
-				ol.byFile[p.Filename][p.Line] = true
-			}
-		}
-	}
-	return ol
+func newAnnotatedLines(fset *token.FileSet) *annotatedLines {
+	return &annotatedLines{fset: fset, byFile: make(map[string]map[int]bool)}
 }
 
-// isOptional reports whether the source position pos falls on a line marked
-// with //ctx:optional. The comment must be on the same line as the call.
-func (ol *optionalLines) isOptional(pos token.Pos) bool {
-	p := ol.fset.Position(pos)
+func (al *annotatedLines) record(pos token.Pos) {
+	p := al.fset.Position(pos)
+	if !p.IsValid() {
+		return
+	}
+	if al.byFile[p.Filename] == nil {
+		al.byFile[p.Filename] = make(map[int]bool)
+	}
+	al.byFile[p.Filename][p.Line] = true
+}
+
+func (al *annotatedLines) isMarked(pos token.Pos) bool {
+	p := al.fset.Position(pos)
 	if !p.IsValid() {
 		return false
 	}
-	return ol.byFile[p.Filename][p.Line]
+	return al.byFile[p.Filename][p.Line]
+}
+
+// buildMarkedLines scans all comments for lines containing the given marker
+// substring and returns an annotatedLines recording their positions.
+func buildMarkedLines(pass *analysis.Pass, marker string) *annotatedLines {
+	al := newAnnotatedLines(pass.Fset)
+	for _, f := range pass.Files {
+		for _, cg := range f.Comments {
+			for _, c := range cg.List {
+				if strings.Contains(c.Text, marker) {
+					al.record(c.Pos())
+				}
+			}
+		}
+	}
+	return al
 }
 
 // ─── Annotation parsing (escape hatch) ───────────────────────────────────────
@@ -185,9 +295,10 @@ func (ol *optionalLines) isOptional(pos token.Pos) bool {
 const (
 	requiresPrefix = "//ctx:requires "
 	providesPrefix = "//ctx:provides "
+	forbidsPrefix  = "//ctx:forbids "
 )
 
-func parseAnnotations(doc *ast.CommentGroup) (requires, provides []string) {
+func parseAnnotations(doc *ast.CommentGroup) (requires, provides, forbids []string) {
 	if doc == nil {
 		return
 	}
@@ -198,6 +309,9 @@ func parseAnnotations(doc *ast.CommentGroup) (requires, provides []string) {
 		}
 		if strings.HasPrefix(text, providesPrefix) {
 			provides = splitKeys(strings.TrimPrefix(text, providesPrefix))
+		}
+		if strings.HasPrefix(text, forbidsPrefix) {
+			forbids = splitKeys(strings.TrimPrefix(text, forbidsPrefix))
 		}
 	}
 	return
@@ -221,8 +335,8 @@ func parseAnnotationFacts(pass *analysis.Pass, insp *inspector.Inspector) map[*t
 	result := make(map[*types.Func]FuncCtxFact)
 	insp.Preorder([]ast.Node{(*ast.FuncDecl)(nil)}, func(n ast.Node) {
 		fn := n.(*ast.FuncDecl)
-		requires, provides := parseAnnotations(fn.Doc)
-		if len(requires) == 0 && len(provides) == 0 {
+		requires, provides, forbids := parseAnnotations(fn.Doc)
+		if len(requires) == 0 && len(provides) == 0 && len(forbids) == 0 {
 			return
 		}
 		obj := pass.TypesInfo.Defs[fn.Name]
@@ -239,40 +353,35 @@ func parseAnnotationFacts(pass *analysis.Pass, insp *inspector.Inspector) map[*t
 		for i, k := range provides {
 			provides[i] = resolveAnnotationKey(pass, k)
 		}
-		result[fnObj] = FuncCtxFact{RequiredKeys: requires, ProvidedKeys: provides}
+		for i, k := range forbids {
+			forbids[i] = resolveAnnotationKey(pass, k)
+		}
+		result[fnObj] = FuncCtxFact{RequiredKeys: requires, ProvidedKeys: provides, ForbiddenKeys: forbids}
 	})
 	return result
 }
 
 // resolveAnnotationKey normalises a key written in an annotation comment to the
 // same fully-qualified "importpath.TypeName" format that ssaKeyType produces.
-//
-// Users may write short package names (e.g. "auth.UserKey") or already-qualified
-// paths (e.g. "myapp/auth.UserKey"). Short names are resolved by matching against
-// the current package's own name and its direct imports. Already-qualified keys
-// (containing "/") are returned unchanged.
 func resolveAnnotationKey(pass *analysis.Pass, key string) string {
-	// Already fully qualified if it contains a slash (import path form).
 	if strings.Contains(key, "/") {
 		return key
 	}
 	dot := strings.LastIndex(key, ".")
 	if dot < 0 {
-		return key // no package prefix — leave as-is
+		return key
 	}
 	pkgName, typeName := key[:dot], key[dot+1:]
 
-	// Current package?
 	if pass.Pkg.Name() == pkgName {
 		return pass.Pkg.Path() + "." + typeName
 	}
-	// Direct import?
 	for _, imp := range pass.Pkg.Imports() {
 		if imp.Name() == pkgName {
 			return imp.Path() + "." + typeName
 		}
 	}
-	return key // unresolvable — leave as-is; will silently fail to match
+	return key
 }
 
 // ─── SSA helpers ─────────────────────────────────────────────────────────────
@@ -298,6 +407,46 @@ func isContextWithValue(fn *ssa.Function) bool {
 		fn.Package().Pkg.Path() == "context"
 }
 
+// isHttpRequestPtr returns true if t is *net/http.Request.
+func isHttpRequestPtr(t types.Type) bool {
+	ptr, ok := t.(*types.Pointer)
+	if !ok {
+		return false
+	}
+	named, ok := ptr.Elem().(*types.Named)
+	if !ok {
+		return false
+	}
+	obj := named.Obj()
+	return obj.Name() == "Request" && obj.Pkg() != nil && obj.Pkg().Path() == "net/http"
+}
+
+// isHttpRequestContextMethod returns true if fn is (*http.Request).Context.
+// Uses fn.Signature.Recv() because fn.Params may be empty for external-package
+// functions (SSA only populates Params for in-package source functions).
+func isHttpRequestContextMethod(fn *ssa.Function) bool {
+	if fn.Name() != "Context" {
+		return false
+	}
+	recv := fn.Signature.Recv()
+	if recv != nil {
+		return isHttpRequestPtr(recv.Type())
+	}
+	return len(fn.Params) >= 1 && isHttpRequestPtr(fn.Params[0].Type())
+}
+
+// isHttpRequestWithContextMethod returns true if fn is (*http.Request).WithContext.
+func isHttpRequestWithContextMethod(fn *ssa.Function) bool {
+	if fn.Name() != "WithContext" {
+		return false
+	}
+	recv := fn.Signature.Recv()
+	if recv != nil {
+		return isHttpRequestPtr(recv.Type())
+	}
+	return len(fn.Params) >= 2 && isHttpRequestPtr(fn.Params[0].Type())
+}
+
 // ssaKeyType returns the qualified type string for an SSA value used as a
 // context key. It unwraps *ssa.MakeInterface because context.Value/WithValue
 // accept any (interface{}), so concrete keys are always boxed at the call site.
@@ -310,7 +459,6 @@ func ssaKeyType(v ssa.Value) string {
 	if t == nil {
 		return ""
 	}
-	// If still an interface after unwrapping, the key is dynamic — skip.
 	if _, ok := t.Underlying().(*types.Interface); ok {
 		return ""
 	}
@@ -319,10 +467,11 @@ func ssaKeyType(v ssa.Value) string {
 	})
 }
 
-// findCtxArgSSA returns the first argument that is a context.Context, or nil.
+// findCtxArgSSA returns the first argument that is a context.Context or
+// *http.Request, or nil.
 func findCtxArgSSA(args []ssa.Value) ssa.Value {
 	for _, arg := range args {
-		if isContextIface(arg.Type()) {
+		if isContextIface(arg.Type()) || isHttpRequestPtr(arg.Type()) {
 			return arg
 		}
 	}
@@ -332,10 +481,9 @@ func findCtxArgSSA(args []ssa.Value) ssa.Value {
 // ─── SSA-based inference ──────────────────────────────────────────────────────
 
 // inferRequiredKeysSSA finds all ctx.Value(key) interface invocations in fn
-// and returns the key types, inferring backward what the function requires.
-// Invocations on lines carrying a //ctx:optional comment are skipped.
-func inferRequiredKeysSSA(fn *ssa.Function, optional *optionalLines) keySet {
-	result := make(keySet)
+// and returns the set of required key types, skipping optional and poison keys.
+func inferRequiredKeysSSA(fn *ssa.Function, optional *annotatedLines, globalOptional, globalPoison keySet) keySet {
+	required := make(keySet)
 	for _, block := range fn.Blocks {
 		for _, instr := range block.Instrs {
 			call, ok := instr.(ssa.CallInstruction)
@@ -343,7 +491,6 @@ func inferRequiredKeysSSA(fn *ssa.Function, optional *optionalLines) keySet {
 				continue
 			}
 			common := call.Common()
-			// context.Value is an interface method (invoke), not a static call.
 			if !common.IsInvoke() || common.Method.Name() != "Value" {
 				continue
 			}
@@ -353,21 +500,26 @@ func inferRequiredKeysSSA(fn *ssa.Function, optional *optionalLines) keySet {
 			if len(common.Args) < 1 {
 				continue
 			}
-			if optional.isOptional(instr.Pos()) {
-				continue // caller decided this lookup is non-mandatory
+			if optional.isMarked(instr.Pos()) {
+				continue
 			}
-			if k := ssaKeyType(common.Args[0]); k != "" {
-				result.add(k)
+			k := ssaKeyType(common.Args[0])
+			if k == "" || globalOptional.contains(k) || globalPoison.contains(k) {
+				continue
 			}
+			required.add(k)
 		}
 	}
-	return result
+	return required
 }
 
-// inferProvidedKeysSSA finds all context.WithValue calls in fn and returns
-// the key types, capturing what keys the function adds to any context.
-func inferProvidedKeysSSA(fn *ssa.Function) keySet {
-	result := make(keySet)
+// inferWriteSitesSSA finds all context.WithValue calls in fn and returns:
+//   - provided:       all keys added (the returned context carries them).
+//   - poisonProvided: keys whose write sites are annotated //ctx:poison or
+//     are in globalPoison. These are a subset of provided.
+func inferWriteSitesSSA(fn *ssa.Function, poison *annotatedLines, globalPoison keySet) (provided, poisonProvided keySet) {
+	provided = make(keySet)
+	poisonProvided = make(keySet)
 	for _, block := range fn.Blocks {
 		for _, instr := range block.Instrs {
 			call, ok := instr.(ssa.CallInstruction)
@@ -385,38 +537,51 @@ func inferProvidedKeysSSA(fn *ssa.Function) keySet {
 			if len(common.Args) < 2 {
 				continue
 			}
-			if k := ssaKeyType(common.Args[1]); k != "" {
-				result.add(k)
+			k := ssaKeyType(common.Args[1])
+			if k == "" {
+				continue
+			}
+			provided.add(k)
+			if poison.isMarked(instr.Pos()) || globalPoison.contains(k) {
+				poisonProvided.add(k)
 			}
 		}
 	}
-	return result
+	return provided, poisonProvided
 }
 
 // ─── SSA-based forward dataflow ───────────────────────────────────────────────
 
 // buildValueKeys performs a single forward pass over fn's SSA instructions,
-// tracking which key types each context.Context-typed value provably carries.
+// tracking which key types each context.Context-typed (or *http.Request) value
+// provably carries.
 //
-// Conservative choices:
+// It returns two parallel maps:
+//   - vals:      all keys provably in the context (used for RequiredKeys checking).
+//   - poisonVals: keys that reached the context via a //ctx:poison write site or
+//     a callee's PoisonKeys fact. A ctx.Value call on a context that has a non-
+//     empty poisonVals entry for that key is flagged as a read-after-write error.
+//
+// Poison lineage propagates forward: if ctx1 carries poison key K and you call
+// context.WithValue(ctx1, ...) or a callee that threads ctx1 through, the result
+// also carries K in poisonVals.
+//
+// Conservative choices for both maps:
 //   - phi nodes: intersection of incoming edges (keys present on ALL paths).
 //   - unknown callee: empty set (no keys assumed).
-//   - loops: single pass yields empty keys for phi back-edges (correct: we
-//     can't prove the loop body executed, so we can't prove keys were added).
-func buildValueKeys(pass *analysis.Pass, fn *ssa.Function) map[ssa.Value]keySet {
-	vals := make(map[ssa.Value]keySet)
+func buildValueKeys(pass *analysis.Pass, fn *ssa.Function, poisonMarks *annotatedLines, globalPoison keySet) (vals, poisonVals map[ssa.Value]keySet) {
+	vals = make(map[ssa.Value]keySet)
+	poisonVals = make(map[ssa.Value]keySet)
 
-	// Seed context parameters from this function's own fact (annotation keys).
 	fnObj, _ := fn.Object().(*types.Func)
 	var selfFact FuncCtxFact
 	if fnObj != nil {
 		pass.ImportObjectFact(fnObj, &selfFact)
 	}
 	for _, p := range fn.Params {
-		if isContextIface(p.Type()) {
-			// Seed with RequiredKeys: the annotation contract says callers will
-			// provide these keys, so we may assume they are present inside the body.
+		if isContextIface(p.Type()) || isHttpRequestPtr(p.Type()) {
 			vals[p] = newKeySet(selfFact.RequiredKeys...)
+			poisonVals[p] = make(keySet) // incoming params carry no poison lineage
 		}
 	}
 
@@ -424,64 +589,150 @@ func buildValueKeys(pass *analysis.Pass, fn *ssa.Function) map[ssa.Value]keySet 
 		for _, instr := range block.Instrs {
 			switch v := instr.(type) {
 			case *ssa.Phi:
-				if !isContextIface(v.Type()) {
+				if !isContextIface(v.Type()) && !isHttpRequestPtr(v.Type()) {
 					continue
 				}
-				// Conservative intersection across all incoming paths.
-				var merged keySet
+				// Conservative intersection across all incoming paths for both maps.
+				var mergedVals, mergedPois keySet
 				for i, edge := range v.Edges {
-					edgeKeys := vals[edge]
-					if edgeKeys == nil {
-						edgeKeys = make(keySet)
+					ev := vals[edge]
+					if ev == nil {
+						ev = make(keySet)
+					}
+					ep := poisonVals[edge]
+					if ep == nil {
+						ep = make(keySet)
 					}
 					if i == 0 {
-						merged = edgeKeys
+						mergedVals = ev
+						mergedPois = ep
 					} else {
-						merged = intersectKeySet(merged, edgeKeys)
+						mergedVals = intersectKeySet(mergedVals, ev)
+						mergedPois = intersectKeySet(mergedPois, ep)
 					}
 				}
-				vals[v] = merged
+				vals[v] = mergedVals
+				poisonVals[v] = mergedPois
 
 			case *ssa.Call:
-				if !isContextIface(v.Type()) {
-					continue
-				}
 				common := v.Common()
 				if common.IsInvoke() {
 					continue
 				}
 				callee := common.StaticCallee()
-				if callee != nil && isContextWithValue(callee) && len(common.Args) >= 2 {
-					parent := vals[common.Args[0]]
-					if parent == nil {
-						parent = make(keySet)
+
+				if isContextIface(v.Type()) {
+					if callee != nil && isContextWithValue(callee) && len(common.Args) >= 2 {
+						parent := vals[common.Args[0]]
+						parentPois := poisonVals[common.Args[0]]
+						if parent == nil {
+							parent = make(keySet)
+						}
+						if parentPois == nil {
+							parentPois = make(keySet)
+						}
+						k := ssaKeyType(common.Args[1])
+						if k != "" {
+							vals[v] = parent.union(newKeySet(k))
+							if poisonMarks.isMarked(instr.Pos()) || globalPoison.contains(k) {
+								poisonVals[v] = parentPois.union(newKeySet(k))
+							} else {
+								poisonVals[v] = parentPois
+							}
+						} else {
+							vals[v] = parent
+							poisonVals[v] = parentPois
+						}
+
+					} else if callee != nil && isHttpRequestContextMethod(callee) && len(common.Args) >= 1 {
+						// r.Context(): propagate both maps from r.
+						reqVals := vals[common.Args[0]]
+						reqPois := poisonVals[common.Args[0]]
+						if reqVals == nil {
+							reqVals = make(keySet)
+						}
+						if reqPois == nil {
+							reqPois = make(keySet)
+						}
+						vals[v] = reqVals
+						poisonVals[v] = reqPois
+
+					} else if callee != nil {
+						if calleeObj, ok := callee.Object().(*types.Func); ok {
+							var fact FuncCtxFact
+							if pass.ImportObjectFact(calleeObj, &fact) {
+								// ProvidedKeys + PoisonKeys both end up in the returned context.
+								result := newKeySet(fact.ProvidedKeys...)
+								for _, k := range fact.PoisonKeys {
+									result.add(k)
+								}
+								vals[v] = result
+								// Poison lineage: parent's poison + callee's poison keys.
+								parentArg := findCtxArgSSA(common.Args)
+								pois := newKeySet(fact.PoisonKeys...)
+								if parentArg != nil {
+									if pp := poisonVals[parentArg]; pp != nil {
+										pois = pp.union(pois)
+									}
+								}
+								poisonVals[v] = pois
+								continue
+							}
+						}
+						vals[v] = make(keySet)
+						poisonVals[v] = make(keySet)
 					}
-					k := ssaKeyType(common.Args[1])
-					if k != "" {
-						vals[v] = parent.union(newKeySet(k))
+
+				} else if isHttpRequestPtr(v.Type()) && callee != nil {
+					if isHttpRequestWithContextMethod(callee) && len(common.Args) >= 2 {
+						// r.WithContext(ctx): propagate ctx's keys and poison lineage to r.
+						ctxVals := vals[common.Args[1]]
+						ctxPois := poisonVals[common.Args[1]]
+						if ctxVals == nil {
+							ctxVals = make(keySet)
+						}
+						if ctxPois == nil {
+							ctxPois = make(keySet)
+						}
+						vals[v] = ctxVals
+						poisonVals[v] = ctxPois
 					} else {
-						vals[v] = parent
-					}
-				} else if callee != nil {
-					if calleeObj, ok := callee.Object().(*types.Func); ok {
-						var fact FuncCtxFact
-						if pass.ImportObjectFact(calleeObj, &fact) {
-							vals[v] = newKeySet(fact.ProvidedKeys...)
-							continue
+						if calleeObj, ok := callee.Object().(*types.Func); ok {
+							var fact FuncCtxFact
+							if pass.ImportObjectFact(calleeObj, &fact) {
+								result := newKeySet(fact.ProvidedKeys...)
+								for _, k := range fact.PoisonKeys {
+									result.add(k)
+								}
+								vals[v] = result
+								parentArg := findCtxArgSSA(common.Args)
+								pois := newKeySet(fact.PoisonKeys...)
+								if parentArg != nil {
+									if pp := poisonVals[parentArg]; pp != nil {
+										pois = pp.union(pois)
+									}
+								}
+								poisonVals[v] = pois
+							}
 						}
 					}
-					vals[v] = make(keySet)
 				}
 			}
 		}
 	}
-	return vals
+	return vals, poisonVals
 }
 
-// checkFuncSSA checks every static call site in fn: if the callee has
-// RequiredKeys, verify they are provably present in the context argument.
-func checkFuncSSA(pass *analysis.Pass, fn *ssa.Function) {
-	valueKeys := buildValueKeys(pass, fn)
+// checkFuncSSA checks every relevant instruction in fn:
+//
+//   - ctx.Value(K) where poisonVals[ctx] contains K → read-after-write error.
+//   - Callee RequiredKeys: context must provably carry the key.
+//   - Callee ForbiddenKeys: context must not carry the key (from //ctx:forbids).
+//
+// Consecutive poison writes without an intervening read are always allowed;
+// the error is solely about reading a key whose poison lineage includes K.
+func checkFuncSSA(pass *analysis.Pass, fn *ssa.Function, poisonMarks *annotatedLines, globalPoison keySet) {
+	vals, poisonVals := buildValueKeys(pass, fn, poisonMarks, globalPoison)
 
 	for _, block := range fn.Blocks {
 		for _, instr := range block.Instrs {
@@ -490,19 +741,42 @@ func checkFuncSSA(pass *analysis.Pass, fn *ssa.Function) {
 				continue
 			}
 			common := call.Common()
+
 			if common.IsInvoke() {
+				// ── Read-site check: ctx.Value(K) after a poison write ────────
+				if common.Method.Name() != "Value" || !isContextIface(common.Value.Type()) {
+					continue
+				}
+				if len(common.Args) < 1 {
+					continue
+				}
+				k := ssaKeyType(common.Args[0])
+				if k == "" {
+					continue
+				}
+				ctxVal := common.Value
+				if pv := poisonVals[ctxVal]; pv != nil && pv.contains(k) {
+					pass.Reportf(instr.Pos(),
+						"ctx.Value reads poison key %q from context that already carries it (context carries: %v)",
+						k, vals[ctxVal].slice())
+				}
 				continue
 			}
+
+			// ── Static call: check RequiredKeys and ForbiddenKeys ─────────────
 			callee := common.StaticCallee()
 			if callee == nil {
-				continue // conservative: skip dynamic/interface callees
+				continue
 			}
 			calleeObj, ok := callee.Object().(*types.Func)
 			if !ok {
 				continue
 			}
 			var fact FuncCtxFact
-			if !pass.ImportObjectFact(calleeObj, &fact) || len(fact.RequiredKeys) == 0 {
+			if !pass.ImportObjectFact(calleeObj, &fact) {
+				continue
+			}
+			if len(fact.RequiredKeys) == 0 && len(fact.ForbiddenKeys) == 0 {
 				continue
 			}
 
@@ -510,20 +784,23 @@ func checkFuncSSA(pass *analysis.Pass, fn *ssa.Function) {
 			if ctxArg == nil {
 				continue
 			}
-			present := valueKeys[ctxArg]
+			present := vals[ctxArg]
 			if present == nil {
 				present = make(keySet)
 			}
 
 			for _, required := range fact.RequiredKeys {
 				if !present.contains(required) {
-					pass.Reportf(
-						instr.Pos(),
+					pass.Reportf(instr.Pos(),
 						"call to %s requires ctx key %q but it is not provably present (have: %v)",
-						calleeObj.Name(),
-						required,
-						present.slice(),
-					)
+						calleeObj.Name(), required, present.slice())
+				}
+			}
+			for _, forbidden := range fact.ForbiddenKeys {
+				if present.contains(forbidden) {
+					pass.Reportf(instr.Pos(),
+						"call to %s must not have ctx key %q present (context carries: %v)",
+						calleeObj.Name(), forbidden, present.slice())
 				}
 			}
 		}
@@ -536,9 +813,12 @@ func run(pass *analysis.Pass) (interface{}, error) {
 	ssainput := pass.ResultOf[buildssa.Analyzer].(*buildssa.SSA)
 	insp := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 
-	// Collect annotation overrides and optional-read markers.
 	annotations := parseAnnotationFacts(pass, insp)
-	optional := buildOptionalLines(pass)
+	optionalMarks := buildMarkedLines(pass, "ctx:optional")
+	poisonMarks := buildMarkedLines(pass, "ctx:poison")
+
+	globalOptional := newKeySet(Config.GlobalOptionalKeys...)
+	globalPoison := newKeySet(Config.GlobalPoisonKeys...)
 
 	// Phase 1: export a FuncCtxFact for every function in this package,
 	// merging SSA-inferred keys with any annotation overrides.
@@ -550,30 +830,37 @@ func run(pass *analysis.Pass) (interface{}, error) {
 
 		annot := annotations[fnObj]
 
+		ssaRequired := inferRequiredKeysSSA(fn, optionalMarks, globalOptional, globalPoison)
 		required := newKeySet(annot.RequiredKeys...)
-		for k := range inferRequiredKeysSSA(fn, optional) {
+		for k := range ssaRequired {
 			required.add(k)
 		}
 
-		provided := newKeySet(annot.ProvidedKeys...)
-		for k := range inferProvidedKeysSSA(fn) {
+		provided, poisonProvided := inferWriteSitesSSA(fn, poisonMarks, globalPoison)
+		for k := range newKeySet(annot.ProvidedKeys...) {
 			provided.add(k)
 		}
 
+		forbidden := newKeySet(annot.ForbiddenKeys...)
+
 		req := required.slice()
 		prov := provided.slice()
-		if len(req) == 0 && len(prov) == 0 {
-			continue // nothing to export; callers have nothing to check
+		forb := forbidden.slice()
+		poison := poisonProvided.slice()
+		if len(req) == 0 && len(prov) == 0 && len(forb) == 0 && len(poison) == 0 {
+			continue
 		}
 		pass.ExportObjectFact(fnObj, &FuncCtxFact{
-			RequiredKeys: req,
-			ProvidedKeys: prov,
+			RequiredKeys:  req,
+			ProvidedKeys:  prov,
+			ForbiddenKeys: forb,
+			PoisonKeys:    poison,
 		})
 	}
 
 	// Phase 2: check every call site in this package against callee facts.
 	for _, fn := range ssainput.SrcFuncs {
-		checkFuncSSA(pass, fn)
+		checkFuncSSA(pass, fn, poisonMarks, globalPoison)
 	}
 
 	return nil, nil

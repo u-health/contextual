@@ -1,0 +1,18 @@
+[tools]
+go = "latest"
+golangci-lint = "latest"
+
+[tasks.test]
+description = "run all tests"
+run = "go test ./..."
+
+[tasks.lint]
+description = "lint the analyzer code"
+run = "golangci-lint run"
+
+[tasks.build]
+description = "build the standalone ctxlint vet tool binary"
+run = "go build -o bin/ctxlint ./cmd"
+
+[tasks.pre-commit]
+depends = ["lint", "test"]

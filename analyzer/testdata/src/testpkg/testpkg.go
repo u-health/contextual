@@ -127,8 +127,8 @@ func CallAllOptional(ctx context.Context) {
 
 // MixedOptional marks only AuthKey as optional; TraceKey is still required.
 func MixedOptional(ctx context.Context) { // want MixedOptional:"requires=testpkg.traceKeyType"
-	_ = ctx.Value(TraceKey)           // required: inferred normally
-	_ = ctx.Value(AuthKey) //ctx:optional // optional: excluded from requirements
+	_ = ctx.Value(TraceKey) // required: inferred normally
+	_ = ctx.Value(AuthKey)  //ctx:optional // optional: excluded from requirements
 }
 
 func CallMixedGood(ctx context.Context) { // want CallMixedGood:"provides=testpkg.traceKeyType"
